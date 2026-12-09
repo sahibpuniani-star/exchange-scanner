@@ -733,7 +733,7 @@ def nse_day(text):
         return None
 
 
-def fetch_nse_deals(start, today, full_days):
+def fetch_nse_deals(start, today, full_days, reported=()):
     """NSE bulk and block deals. The latest day comes from the Large Deals feed (the
     data behind nseindia.in/market-data/large-deals, complete). Earlier days come from
     the deals report, which NSE cuts off at 70 rows a request. A cut-off day is fine if
@@ -789,7 +789,9 @@ def fetch_nse_deals(start, today, full_days):
     if snap_day:
         full_now = {snap_day.isoformat()}
     complete = set(full_days) | full_now
-    missing = sorted((k, d) for k, d in capped if d.isoformat() not in complete)
+    # a day already reported as incomplete is not reported again every night
+    missing = sorted((k, d) for k, d in capped
+                     if d.isoformat() not in complete and d.isoformat() not in set(reported))
     if missing:
         errors["cut-off"] = RuntimeError("only the first 70 %s deals could be read for %s" % (
             "/".join(sorted({k for k, _ in missing})),
@@ -807,11 +809,15 @@ def fetch_nse_deals(start, today, full_days):
         for day in sorted(x for x in per if x):
             note = ""
             if (kind, day) in capped and day != snap_day:
-                note = " (cut off at 70; read in full on an earlier run)" \
-                    if day.isoformat() in complete else " (cut off at 70 - NOT complete)"
+                if day.isoformat() in complete:
+                    note = " (cut off at 70; read in full on an earlier run)"
+                elif day.isoformat() in set(reported):
+                    note = " (cut off at 70; incomplete, already reported)"
+                else:
+                    note = " (cut off at 70 - NOT complete)"
             items.append("%s %d%s" % (day.strftime("%d %b"), per[day], note))
         parts.append("%s: %s" % (kind, ", ".join(items) or "none"))
-    return deals, errors, " | ".join(parts), full_now
+    return deals, errors, " | ".join(parts), full_now, sorted({d.isoformat() for _, d in missing})
 
 
 def fmt_qty(q):
@@ -857,16 +863,35 @@ def scan_bulk_deals(state, mailer, run, today, today_str, first_run):
             # the version before this one read 25 and 26 Nov 2026 in full but did not
             # record it; remember them once so they are not reported as incomplete
             state["nse_full_days"] = ["2026-11-25", "2026-11-26"]
-        got, errors, counts, full_now = fetch_nse_deals(
-            days[0], today, state.get("nse_full_days", []))
+        # NSE sometimes does not answer for a while: try up to three times, a few
+        # minutes apart, before giving up on the complete latest day
+        tries = int(os.environ.get("NSE_TRIES", "3"))
+        for attempt in range(tries):
+            try:
+                got, errors, counts, full_now, new_cut = fetch_nse_deals(
+                    days[0], today, state.get("nse_full_days", []),
+                    state.get("nse_cut_reported", []))
+                if full_now or attempt == tries - 1:
+                    break
+                print("NSE large deals feed not read - trying again")
+            except Exception as exc:
+                if attempt == tries - 1:
+                    raise
+                print("NSE deals not reachable (%s) - trying again" % type(exc).__name__)
+            time.sleep(int(os.environ.get("NSE_RETRY_WAIT", "120")))
         deals += got
         keep_days = (today - timedelta(days=10)).isoformat()
         state["nse_full_days"] = sorted(
             d for d in set(state.get("nse_full_days", [])) | full_now if d >= keep_days)
+        state["nse_cut_reported"] = sorted(
+            d for d in set(state.get("nse_cut_reported", [])) | set(new_cut) if d >= keep_days)
         for kind, exc in errors.items():
             print("NSE %s deals failed:" % kind, type(exc).__name__, str(exc)[:200])
-        if not errors:
+        fetch_errors = {k: v for k, v in errors.items() if k != "cut-off"}
+        if not fetch_errors:
+            # a cut-off day cannot be fetched again in full, so do not keep catching up on it
             state["bulk_nse_ok"] = today_str
+        if not errors:
             run["bulk_nse"] = "OK - " + counts
         elif "bulk" in errors and "block" in errors:
             run["bulk_nse"] = "FAILED (%s) - the next run catches up" % type(
@@ -906,8 +931,11 @@ def scan_bulk_deals(state, mailer, run, today, today_str, first_run):
         ct = {t for t in name_tokens(d["client"]) if len(t) > 1}
         for n, ws in words:
             if len(ws & ct) >= 2:
-                near.append("%s %s %s - %s: listed as %r, your list has %r" % (
-                    d["exch"], d["kind"], d["date"][:11], d["company"], d["client"], n))
+                line = "%s %s %s - %s - %s %s: listed as %r, your list has %r" % (
+                    d["exch"], d["kind"], d["date"][:11], d["company"], d["side"],
+                    fmt_qty(d["qty"]), d["client"], n)
+                if line not in near:
+                    near.append(line)
     run["bulk_near"] = near
     odd = [n for n in BULK_NAMES if re.search(r"[0-9\t]|^\W|\W$", n.strip()) and not n.strip().endswith(")")]
     run["bulk_list"] = "%d names%s%s" % (len(BULK_NAMES), (
@@ -1229,7 +1257,16 @@ def main():
             print("BSE fetch failed:", type(exc).__name__, str(exc)[:200])
         days = catch_up_days(state.get("nse_ok"), today, first_run)
         try:
-            got, run["nse_counts"] = fetch_nse(state["seen"], days[0], today)
+            tries = int(os.environ.get("NSE_TRIES", "3"))
+            for attempt in range(tries):
+                try:
+                    got, run["nse_counts"] = fetch_nse(state["seen"], days[0], today)
+                    break
+                except Exception as exc:
+                    if attempt == tries - 1:
+                        raise
+                    print("NSE announcements not reachable (%s) - trying again" % type(exc).__name__)
+                    time.sleep(int(os.environ.get("NSE_RETRY_WAIT", "120")))
             items += got
             if sum(run["nse_counts"].values()):
                 state["nse_ok"] = today_str
